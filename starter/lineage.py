@@ -1,4 +1,6 @@
 from collections import defaultdict, deque
+from collections.abc import Iterator
+from datetime import datetime
 
 from lib.runevent import column_lineage_facet, dataset, to_wire
 from lib.types import ColumnEdge, ColumnRef, DatasetRef, ImpactResult, RunContext
@@ -34,7 +36,19 @@ def build_run_event(context: RunContext, event_type: str, inputs: list[DatasetRe
     if event_type not in {"START", "COMPLETE", "FAIL"}:
         raise ValueError("Loại sự kiện lineage chưa được hỗ trợ")
     sources = [dataset(ref) for ref in sorted(inputs)]
-    raise NotImplementedError("TODO CP4: build_run_event")
+    targets = []
+    if event_type == "COMPLETE":
+        targets = [dataset(ref, column_lineage_facet(ref, column_edges)) for ref in sorted(outputs)]
+    return to_wire(context, event_type, sources, targets)
+
+
+def _output_edges(event: dict) -> Iterator[ColumnEdge]:
+    for output in event.get("outputs", []):
+        facet = output.get("facets", {}).get("columnLineage", {})
+        for field, lineage in facet.get("fields", {}).items():
+            target = ColumnRef(output["namespace"], output["name"], field)
+            for ref in lineage.get("inputFields", []):
+                yield ColumnEdge(ColumnRef(ref["namespace"], ref["name"], ref["field"]), target)
 
 
 def trace_impact(events: list[dict], origin: ColumnRef, run_ids: set[str],
@@ -50,4 +64,36 @@ def trace_impact(events: list[dict], origin: ColumnRef, run_ids: set[str],
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch5 s45–s58, Ch7 s75–s77 và s96.
     """
-    raise NotImplementedError("TODO CP4: trace_impact")
+    runs = defaultdict(list)
+    for event in events:
+        run_id = event["run"]["runId"]
+        if run_id in run_ids:
+            runs[run_id].append(event)
+
+    observed = set()
+    for run in runs.values():
+        if len(run) != 2:
+            continue
+        start, terminal = sorted(run, key=lambda event: datetime.fromisoformat(event["eventTime"]))
+        if (start["eventType"], terminal["eventType"]) != ("START", "COMPLETE"):
+            continue
+        start_job, terminal_job = start["job"], terminal["job"]
+        if (start_job["namespace"], start_job["name"]) != (terminal_job["namespace"], terminal_job["name"]):
+            continue
+        observed.update(_output_edges(terminal))
+
+    confirmed = reachable(origin, observed)
+    possible = reachable(origin, observed | expected_edges)
+    impacts = {}
+    paths = {}
+    for column in sorted(possible.keys() - {origin}):
+        key = f"{column.name}/{column.field}"
+        if column in confirmed:
+            impacts[key] = "CONFIRMED_IMPACT"
+            paths[key] = confirmed[column]
+        else:
+            impacts[key] = "POSSIBLE_IMPACT"
+            paths[key] = possible[column]
+
+    coverage = f"{len(observed & expected_edges)}/{len(expected_edges)}"
+    return ImpactResult(coverage, sorted(observed), impacts, paths)
